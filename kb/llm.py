@@ -133,6 +133,9 @@ def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
 
 # ------------------------------------------------------------------------ providers
 THINKING_FLOOR = int(os.getenv("LLM_MIN_MAX_TOKENS", "2048"))
+# openai provider only: passed as `reasoning_effort` (e.g. minimal|low|medium|high, or none on Gemini).
+# Hidden thinking tokens are billed as output, so a low effort cuts cost on reasoning models.
+REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "").strip()
 
 
 def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
@@ -172,12 +175,23 @@ def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str,
     from openai import OpenAI
 
     client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    extra = {"reasoning_effort": REASONING_EFFORT} if REASONING_EFFORT else {}
     resp = client.chat.completions.create(
+        **extra,
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
-        model=model, max_completion_tokens=max_tokens,
+        # Reasoning models (OpenAI o-series, Gemini 2.5+/3.x) spend hidden thinking tokens from this
+        # budget, so apply the same floor as _anthropic; the cache key keeps the caller's value.
+        model=model, max_completion_tokens=max(max_tokens, THINKING_FLOOR),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
     u = resp.usage
-    return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
+    choice = resp.choices[0]
+    if choice.finish_reason == "length":
+        print(f"  [llm] WARNING: {model} hit the token limit, reply truncated "
+              f"(raise LLM_MIN_MAX_TOKENS, now {THINKING_FLOOR})")
+    # Some OpenAI-compatible endpoints (Gemini) leave the billed thinking tokens out of
+    # completion_tokens; total - prompt counts them so cost_usd() is not underestimated.
+    out_tokens = max(u.completion_tokens or 0, (u.total_tokens or 0) - (u.prompt_tokens or 0))
+    return choice.message.content or "", u.prompt_tokens, out_tokens
 
 
 def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
@@ -231,7 +245,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    tag = f"{provider}:{model}"
+    if provider == "openai" and REASONING_EFFORT:   # different effort = different answer: keep caches apart
+        tag += f":effort={REASONING_EFFORT}"
+    key = _cache_key(tag, system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()

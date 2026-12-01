@@ -84,8 +84,25 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    done = "\n".join(f"- {h['action']}({h['arg']})" for h in history) or "- search(<the question itself>)"
+    slugs = ", ".join(dict.fromkeys(it["slug"] for it in evidence.values())) or "(none)"
+    prompt = (f"Question: {question}\n\n"
+              f"Evidence collected so far:\n{_context(evidence) or '(no evidence yet)'}\n\n"
+              f"Pages in the evidence: {slugs}\n"
+              f"Previous actions (do NOT repeat any of them):\n{done}\n\n"
+              "Reply with the JSON object only.")
+    raw = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300), default={})
+    if not isinstance(raw, dict):
+        raw = {}
+    verdict = {"sufficient": raw.get("sufficient") is True or str(raw.get("sufficient")).lower() == "true",
+               "missing": str(raw.get("missing") or ""),
+               "action": str(raw.get("action") or "answer").strip(),
+               "arg": str(raw.get("arg") or "").strip()}
+    # Safe fallback: an unparseable reply, an unknown action or a verdict of "sufficient" all end the
+    # loop with "answer", so a bad judge can never make the agent loop or crash.
+    if verdict["sufficient"] or verdict["action"] not in TOOLS:
+        verdict["action"] = "answer"
+    return verdict
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +115,30 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence = {it["id"]: it for it in tool_search(question)}
+    trace: list[dict] = []
+    stop = "max_steps"
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        trace.append(verdict)
+        if verdict["action"] == "answer" or not verdict["arg"]:
+            verdict["added"] = 0
+            stop = "sufficient" if verdict["sufficient"] else "judge_answer"
+            break
+        new = [it for it in TOOLS[verdict["action"]](verdict["arg"]) if it["id"] not in evidence]
+        verdict["added"] = len(new)
+        if not new:                     # the action brought nothing new: the agent is stuck
+            stop = "stuck"
+            break
+        evidence.update({it["id"]: it for it in new})
+    context = _context(evidence)
+    return {"answer": generate(question, context),
+            "pages": list(dict.fromkeys(it["slug"] for it in evidence.values())),
+            "steps": len(trace),
+            "sufficient": bool(trace and trace[-1]["sufficient"]),
+            "stop": stop,
+            "trace": trace,
+            "context_tokens": llm.approx_tokens(context)}
 
 
 if __name__ == "__main__":
